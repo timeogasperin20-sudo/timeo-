@@ -15,6 +15,14 @@ export interface TranscriptEntry {
   isPartial?: boolean;
 }
 
+interface ServerMessage {
+  type?: string;
+  sessionId?: string;
+  data?: string;
+  text?: string;
+  message?: string;
+}
+
 function downsampleTo16k(
   input: Float32Array,
   sourceSampleRate: number
@@ -77,6 +85,9 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
   const [audioLevel, setAudioLevel] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const sseAbortRef = useRef<AbortController | null>(null);
+  const httpSessionIdRef = useRef<string | null>(null);
+  const transportModeRef = useRef<"ws" | "http" | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -90,6 +101,7 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
   const rafRef = useRef<number | null>(null);
   const micLevelRef = useRef<number>(0);
   const pendingPromptRef = useRef<string | null>(null);
+  const httpSendQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const updateStatus = useCallback((next: VoiceConnectionState) => {
     statusRef.current = next;
@@ -112,6 +124,37 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       nextStartTimeRef.current = 0;
     }
   }, []);
+
+  const sendToTransport = useCallback(
+    (payload: Record<string, unknown>) => {
+      if (
+        transportModeRef.current === "ws" &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
+        wsRef.current.send(JSON.stringify(payload));
+        return;
+      }
+
+      if (
+        transportModeRef.current === "http" &&
+        httpSessionIdRef.current
+      ) {
+        const sessionId = httpSessionIdRef.current;
+        httpSendQueueRef.current = httpSendQueueRef.current
+          .then(async () => {
+            if (!httpSessionIdRef.current) return;
+            await fetch("/api/live/input", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              credentials: "same-origin",
+              body: JSON.stringify({ sessionId, ...payload }),
+            });
+          })
+          .catch(() => {});
+      }
+    },
+    []
+  );
 
   const cleanupSession = useCallback(() => {
     if (rafRef.current !== null) {
@@ -158,6 +201,23 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       wsRef.current = null;
     }
 
+    if (httpSessionIdRef.current) {
+      const sid = httpSessionIdRef.current;
+      httpSessionIdRef.current = null;
+      fetch("/api/live/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ sessionId: sid, type: "close" }),
+      }).catch(() => {});
+    }
+
+    if (sseAbortRef.current) {
+      sseAbortRef.current.abort();
+      sseAbortRef.current = null;
+    }
+
+    transportModeRef.current = null;
     micLevelRef.current = 0;
     setAudioLevel(0);
   }, [clearPlaybackQueue]);
@@ -199,46 +259,49 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     );
   }, []);
 
-  const playPcm24Chunk = useCallback((base64Data: string) => {
-    const outCtx = outputAudioCtxRef.current;
-    const analyser = outputAnalyserRef.current;
-    if (!outCtx || !analyser) return;
+  const playPcm24Chunk = useCallback(
+    (base64Data: string) => {
+      const outCtx = outputAudioCtxRef.current;
+      const analyser = outputAnalyserRef.current;
+      if (!outCtx || !analyser) return;
 
-    const float32 = base64ToFloat32Pcm24(base64Data);
-    if (float32.length === 0) return;
+      const float32 = base64ToFloat32Pcm24(base64Data);
+      if (float32.length === 0) return;
 
-    const audioBuffer = outCtx.createBuffer(1, float32.length, 24000);
-    audioBuffer.getChannelData(0).set(float32);
+      const audioBuffer = outCtx.createBuffer(1, float32.length, 24000);
+      audioBuffer.getChannelData(0).set(float32);
 
-    const source = outCtx.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(analyser);
+      const source = outCtx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(analyser);
 
-    const now = outCtx.currentTime;
-    if (nextStartTimeRef.current < now) {
-      nextStartTimeRef.current = now + 0.025;
-    }
-
-    activeSourcesRef.current.add(source);
-    if (statusRef.current !== "speaking") {
-      updateStatus("speaking");
-    }
-
-    source.onended = () => {
-      activeSourcesRef.current.delete(source);
-      source.disconnect();
-      if (
-        activeSourcesRef.current.size === 0 &&
-        wsRef.current?.readyState === WebSocket.OPEN &&
-        statusRef.current === "speaking"
-      ) {
-        updateStatus("listening");
+      const now = outCtx.currentTime;
+      if (nextStartTimeRef.current < now) {
+        nextStartTimeRef.current = now + 0.025;
       }
-    };
 
-    source.start(nextStartTimeRef.current);
-    nextStartTimeRef.current += audioBuffer.duration;
-  }, [updateStatus]);
+      activeSourcesRef.current.add(source);
+      if (statusRef.current !== "speaking") {
+        updateStatus("speaking");
+      }
+
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        source.disconnect();
+        if (
+          activeSourcesRef.current.size === 0 &&
+          transportModeRef.current !== null &&
+          statusRef.current === "speaking"
+        ) {
+          updateStatus("listening");
+        }
+      };
+
+      source.start(nextStartTimeRef.current);
+      nextStartTimeRef.current += audioBuffer.duration;
+    },
+    [updateStatus]
+  );
 
   const startLevelMeter = useCallback(() => {
     const frequencyData = new Uint8Array(64);
@@ -264,6 +327,198 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     rafRef.current = requestAnimationFrame(tick);
   }, []);
 
+  const startMicPipeline = useCallback(
+    (inputCtx: AudioContext, stream: MediaStream) => {
+      if (processorRef.current) return;
+
+      const source = inputCtx.createMediaStreamSource(stream);
+      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      processorRef.current = processor;
+
+      const zeroGain = inputCtx.createGain();
+      zeroGain.gain.value = 0;
+
+      source.connect(processor);
+      processor.connect(zeroGain);
+      zeroGain.connect(inputCtx.destination);
+
+      processor.onaudioprocess = (event) => {
+        if (transportModeRef.current === null) return;
+        const channelData = event.inputBuffer.getChannelData(0);
+
+        if (isMutedRef.current) {
+          micLevelRef.current = 0;
+          return;
+        }
+
+        let sumSq = 0;
+        for (let i = 0; i < channelData.length; i++) {
+          sumSq += channelData[i] * channelData[i];
+        }
+        const rms = Math.sqrt(sumSq / channelData.length);
+        micLevelRef.current = Math.min(1, rms * 5.5);
+
+        const pcm16k = downsampleTo16k(channelData, inputCtx.sampleRate);
+        const base64 = float32ToPcm16Base64(pcm16k);
+        sendToTransport({ type: "audio", data: base64 });
+      };
+
+      startLevelMeter();
+    },
+    [sendToTransport, startLevelMeter]
+  );
+
+  const handleServerMessage = useCallback(
+    (msg: ServerMessage, inputCtx: AudioContext, stream: MediaStream) => {
+      if (msg.type === "session" && msg.sessionId) {
+        httpSessionIdRef.current = msg.sessionId;
+        return;
+      }
+
+      if (msg.type === "ready") {
+        startMicPipeline(inputCtx, stream);
+        updateStatus("listening");
+        const langOption =
+          LANGUAGES.find((l) => l.code === languageRef.current) ?? LANGUAGES[0];
+
+        const promptToSend = pendingPromptRef.current;
+        pendingPromptRef.current = null;
+
+        if (promptToSend) {
+          setTranscript((prev) => [
+            ...prev.map((e) => ({ ...e, isPartial: false })),
+            {
+              id: `user-${Date.now()}`,
+              speaker: "user",
+              text: promptToSend,
+              isPartial: false,
+            },
+          ]);
+          sendToTransport({ type: "text", text: promptToSend });
+        } else {
+          sendToTransport({
+            type: "text",
+            text: langOption.greetingPrompt,
+          });
+        }
+      } else if (msg.type === "audio" && msg.data) {
+        finalizeSpeakerTurn("user");
+        playPcm24Chunk(msg.data);
+      } else if (msg.type === "inputTranscript" && msg.text) {
+        finalizeSpeakerTurn("tilo");
+        appendTranscriptChunk("user", msg.text);
+      } else if (msg.type === "outputTranscript" && msg.text) {
+        finalizeSpeakerTurn("user");
+        appendTranscriptChunk("tilo", msg.text);
+      } else if (msg.type === "interrupted") {
+        clearPlaybackQueue();
+        finalizeSpeakerTurn();
+        updateStatus("listening");
+      } else if (msg.type === "turnComplete") {
+        finalizeSpeakerTurn();
+        if (activeSourcesRef.current.size === 0) {
+          updateStatus("listening");
+        }
+      } else if (msg.type === "error") {
+        setErrorMessage(
+          msg.message ?? "Unable to maintain voice connection."
+        );
+        cleanupSession();
+        updateStatus("error");
+      } else if (msg.type === "closed") {
+        finalizeSpeakerTurn();
+        cleanupSession();
+        if (statusRef.current !== "error") {
+          updateStatus("idle");
+        }
+      }
+    },
+    [
+      appendTranscriptChunk,
+      cleanupSession,
+      clearPlaybackQueue,
+      finalizeSpeakerTurn,
+      playPcm24Chunk,
+      sendToTransport,
+      startMicPipeline,
+      updateStatus,
+    ]
+  );
+
+  const connectHttpStream = useCallback(
+    async (inputCtx: AudioContext, stream: MediaStream) => {
+      const controller = new AbortController();
+      sseAbortRef.current = controller;
+      transportModeRef.current = "http";
+
+      try {
+        const response = await fetch(
+          `/api/live/stream?lang=${languageRef.current}`,
+          {
+            method: "GET",
+            credentials: "same-origin",
+            headers: { Accept: "text/event-stream" },
+            signal: controller.signal,
+          }
+        );
+
+        if (!response.ok || !response.body) {
+          throw new Error(
+            `Unable to connect voice stream (${response.status}).`
+          );
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split("\n\n");
+          buffer = events.pop() ?? "";
+
+          for (const rawEvent of events) {
+            const dataLines = rawEvent
+              .split("\n")
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart());
+
+            if (dataLines.length === 0) continue;
+
+            try {
+              const msg = JSON.parse(dataLines.join("\n")) as ServerMessage;
+              handleServerMessage(msg, inputCtx, stream);
+            } catch {
+              // Ignore malformed SSE chunk
+            }
+          }
+        }
+
+        finalizeSpeakerTurn();
+        if (
+          statusRef.current !== "idle" &&
+          statusRef.current !== "error"
+        ) {
+          cleanupSession();
+          updateStatus("idle");
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Connection error. Please try again.";
+        setErrorMessage(message);
+        cleanupSession();
+        updateStatus("error");
+      }
+    },
+    [cleanupSession, finalizeSpeakerTurn, handleServerMessage, updateStatus]
+  );
+
   const startSession = useCallback(
     async (initialPrompt?: string) => {
       if (
@@ -271,8 +526,8 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
         statusRef.current === "listening" ||
         statusRef.current === "speaking"
       ) {
-        if (initialPrompt && wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "text", text: initialPrompt }));
+        if (initialPrompt && transportModeRef.current !== null) {
+          sendToTransport({ type: "text", text: initialPrompt });
           setTranscript((prev) => [
             ...prev.map((e) => ({ ...e, isPartial: false })),
             {
@@ -319,125 +574,66 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
           `${protocol}//${location.host}/live?lang=${languageRef.current}`
         );
         wsRef.current = ws;
+        transportModeRef.current = "ws";
+
+        let wsOpened = false;
+        let fellBackToHttp = false;
+
+        const triggerHttpFallback = () => {
+          if (fellBackToHttp || statusRef.current === "idle") return;
+          fellBackToHttp = true;
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+          wsRef.current = null;
+          void connectHttpStream(inputCtx, stream);
+        };
+
+        const openTimeout = window.setTimeout(() => {
+          if (!wsOpened) {
+            triggerHttpFallback();
+          }
+        }, 2500);
 
         ws.onopen = () => {
-          const source = inputCtx.createMediaStreamSource(stream);
-          const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-          processorRef.current = processor;
-
-          // Mute local monitor loop while keeping processor running
-          const zeroGain = inputCtx.createGain();
-          zeroGain.gain.value = 0;
-
-          source.connect(processor);
-          processor.connect(zeroGain);
-          zeroGain.connect(inputCtx.destination);
-
-          processor.onaudioprocess = (event) => {
-            if (ws.readyState !== WebSocket.OPEN) return;
-            const channelData = event.inputBuffer.getChannelData(0);
-
-            if (isMutedRef.current) {
-              micLevelRef.current = 0;
-              return;
-            }
-
-            let sumSq = 0;
-            for (let i = 0; i < channelData.length; i++) {
-              sumSq += channelData[i] * channelData[i];
-            }
-            const rms = Math.sqrt(sumSq / channelData.length);
-            micLevelRef.current = Math.min(1, rms * 5.5);
-
-            const pcm16k = downsampleTo16k(channelData, inputCtx.sampleRate);
-            const base64 = float32ToPcm16Base64(pcm16k);
-            ws.send(JSON.stringify({ type: "audio", data: base64 }));
-          };
-
-          startLevelMeter();
+          if (fellBackToHttp) return;
+          wsOpened = true;
+          window.clearTimeout(openTimeout);
+          startMicPipeline(inputCtx, stream);
         };
 
         ws.onmessage = (event) => {
-          let msg: {
-            type?: string;
-            data?: string;
-            text?: string;
-            message?: string;
-          };
+          if (fellBackToHttp) return;
+          let msg: ServerMessage;
           try {
             msg = JSON.parse(event.data);
           } catch {
             return;
           }
-
-          if (msg.type === "ready") {
-            updateStatus("listening");
-            const langOption =
-              LANGUAGES.find((l) => l.code === languageRef.current) ??
-              LANGUAGES[0];
-
-            const promptToSend = pendingPromptRef.current;
-            pendingPromptRef.current = null;
-
-            if (promptToSend) {
-              setTranscript((prev) => [
-                ...prev.map((e) => ({ ...e, isPartial: false })),
-                {
-                  id: `user-${Date.now()}`,
-                  speaker: "user",
-                  text: promptToSend,
-                  isPartial: false,
-                },
-              ]);
-              ws.send(JSON.stringify({ type: "text", text: promptToSend }));
-            } else {
-              ws.send(
-                JSON.stringify({
-                  type: "text",
-                  text: langOption.greetingPrompt,
-                })
-              );
-            }
-          } else if (msg.type === "audio" && msg.data) {
-            finalizeSpeakerTurn("user");
-            playPcm24Chunk(msg.data);
-          } else if (msg.type === "inputTranscript" && msg.text) {
-            finalizeSpeakerTurn("tilo");
-            appendTranscriptChunk("user", msg.text);
-          } else if (msg.type === "outputTranscript" && msg.text) {
-            finalizeSpeakerTurn("user");
-            appendTranscriptChunk("tilo", msg.text);
-          } else if (msg.type === "interrupted") {
-            clearPlaybackQueue();
-            finalizeSpeakerTurn();
-            updateStatus("listening");
-          } else if (msg.type === "turnComplete") {
-            finalizeSpeakerTurn();
-            if (activeSourcesRef.current.size === 0) {
-              updateStatus("listening");
-            }
-          } else if (msg.type === "error") {
-            setErrorMessage(
-              msg.message ?? "Unable to maintain voice connection."
-            );
-            cleanupSession();
-            updateStatus("error");
-          } else if (msg.type === "closed") {
-            finalizeSpeakerTurn();
-            cleanupSession();
-            if (statusRef.current !== "error") {
-              updateStatus("idle");
-            }
-          }
+          handleServerMessage(msg, inputCtx, stream);
         };
 
         ws.onerror = () => {
-          setErrorMessage("WebSocket connection error. Please try again.");
+          if (fellBackToHttp) return;
+          window.clearTimeout(openTimeout);
+          if (!wsOpened) {
+            triggerHttpFallback();
+            return;
+          }
+          setErrorMessage("Connection error. Please try again.");
           cleanupSession();
           updateStatus("error");
         };
 
         ws.onclose = () => {
+          if (fellBackToHttp) return;
+          window.clearTimeout(openTimeout);
+          if (!wsOpened) {
+            triggerHttpFallback();
+            return;
+          }
           finalizeSpeakerTurn();
           if (
             statusRef.current !== "idle" &&
@@ -460,12 +656,12 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       }
     },
     [
-      appendTranscriptChunk,
       cleanupSession,
-      clearPlaybackQueue,
+      connectHttpStream,
       finalizeSpeakerTurn,
-      playPcm24Chunk,
-      startLevelMeter,
+      handleServerMessage,
+      sendToTransport,
+      startMicPipeline,
       updateStatus,
     ]
   );
@@ -485,22 +681,23 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     });
   }, []);
 
-  const setLanguage = useCallback((nextLang: LanguageCode) => {
-    languageRef.current = nextLang;
-    setLanguageState(nextLang);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({ type: "language", language: nextLang })
-      );
-    }
-  }, []);
+  const setLanguage = useCallback(
+    (nextLang: LanguageCode) => {
+      languageRef.current = nextLang;
+      setLanguageState(nextLang);
+      if (transportModeRef.current !== null) {
+        sendToTransport({ type: "language", language: nextLang });
+      }
+    },
+    [sendToTransport]
+  );
 
   const sendTextMessage = useCallback(
     (text: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
 
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (transportModeRef.current !== null && statusRef.current !== "connecting") {
         finalizeSpeakerTurn();
         setTranscript((prev) => [
           ...prev,
@@ -511,12 +708,12 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
             isPartial: false,
           },
         ]);
-        wsRef.current.send(JSON.stringify({ type: "text", text: trimmed }));
+        sendToTransport({ type: "text", text: trimmed });
       } else {
         startSession(trimmed);
       }
     },
-    [finalizeSpeakerTurn, startSession]
+    [finalizeSpeakerTurn, sendToTransport, startSession]
   );
 
   useEffect(() => {
