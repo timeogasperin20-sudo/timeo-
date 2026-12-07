@@ -44,12 +44,16 @@ function downsampleTo16k(
   return output;
 }
 
-function float32ToPcm16Base64(float32: Float32Array): string {
+function float32ToInt16(float32: Float32Array): Int16Array {
   const int16 = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i++) {
     const clamped = Math.max(-1, Math.min(1, float32[i]));
     int16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
   }
+  return int16;
+}
+
+function int16ToBase64(int16: Int16Array): string {
   const bytes = new Uint8Array(int16.buffer);
   let binary = "";
   const chunkSize = 0x8000;
@@ -57,6 +61,18 @@ function float32ToPcm16Base64(float32: Float32Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+function concatInt16Arrays(chunks: Int16Array[]): Int16Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const merged = new Int16Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  return merged;
 }
 
 function base64ToFloat32Pcm24(base64: string): Float32Array {
@@ -86,8 +102,9 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
 
   const wsRef = useRef<WebSocket | null>(null);
   const sseAbortRef = useRef<AbortController | null>(null);
+  const turnAbortRef = useRef<AbortController | null>(null);
   const httpSessionIdRef = useRef<string | null>(null);
-  const transportModeRef = useRef<"ws" | "http" | null>(null);
+  const transportModeRef = useRef<"ws" | "http" | "turn" | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -102,11 +119,23 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
   const micLevelRef = useRef<number>(0);
   const pendingPromptRef = useRef<string | null>(null);
   const httpSendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const transcriptRef = useRef<TranscriptEntry[]>([]);
+
+  // VAD buffers for Vercel turn-based mode
+  const turnInFlightRef = useRef<boolean>(false);
+  const vadActiveRef = useRef<boolean>(false);
+  const vadSilenceFramesRef = useRef<number>(0);
+  const preRollRef = useRef<Int16Array[]>([]);
+  const recordedChunksRef = useRef<Int16Array[]>([]);
 
   const updateStatus = useCallback((next: VoiceConnectionState) => {
     statusRef.current = next;
     setStatus(next);
   }, []);
+
+  useEffect(() => {
+    transcriptRef.current = transcript;
+  }, [transcript]);
 
   const clearPlaybackQueue = useCallback(() => {
     for (const source of activeSourcesRef.current) {
@@ -123,6 +152,13 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     } else {
       nextStartTimeRef.current = 0;
     }
+  }, []);
+
+  const resetVadState = useCallback(() => {
+    vadActiveRef.current = false;
+    vadSilenceFramesRef.current = 0;
+    preRollRef.current = [];
+    recordedChunksRef.current = [];
   }, []);
 
   const sendToTransport = useCallback(
@@ -163,6 +199,8 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     }
 
     clearPlaybackQueue();
+    resetVadState();
+    turnInFlightRef.current = false;
 
     if (processorRef.current) {
       try {
@@ -217,10 +255,15 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       sseAbortRef.current = null;
     }
 
+    if (turnAbortRef.current) {
+      turnAbortRef.current.abort();
+      turnAbortRef.current = null;
+    }
+
     transportModeRef.current = null;
     micLevelRef.current = 0;
     setAudioLevel(0);
-  }, [clearPlaybackQueue]);
+  }, [clearPlaybackQueue, resetVadState]);
 
   const appendTranscriptChunk = useCallback(
     (speaker: "user" | "tilo", chunk: string) => {
@@ -327,6 +370,148 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     rafRef.current = requestAnimationFrame(tick);
   }, []);
 
+  const executeServerlessTurn = useCallback(
+    async (options: { text?: string; audioPcm16kBase64?: string; hideUserEntry?: boolean }) => {
+      if (transportModeRef.current !== "turn") return;
+      if (turnInFlightRef.current) return;
+
+      turnInFlightRef.current = true;
+      resetVadState();
+
+      if (turnAbortRef.current) {
+        turnAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      turnAbortRef.current = controller;
+
+      const historySnapshot = transcriptRef.current
+        .filter((e) => !e.isPartial)
+        .slice(-8)
+        .map((e) => ({ speaker: e.speaker, text: e.text }));
+
+      let voicePlaceholderId: string | null = null;
+      if (options.audioPcm16kBase64 && !options.hideUserEntry) {
+        voicePlaceholderId = `user-voice-${Date.now()}`;
+        setTranscript((prev) => [
+          ...prev.map((e) => ({ ...e, isPartial: false })),
+          {
+            id: voicePlaceholderId!,
+            speaker: "user",
+            text: "Voice message",
+            isPartial: true,
+          },
+        ]);
+      }
+
+      try {
+        const response = await fetch("/api/tilo-turn", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          signal: controller.signal,
+          body: JSON.stringify({
+            lang: languageRef.current,
+            text: options.text,
+            audioPcm16kBase64: options.audioPcm16kBase64,
+            history: historySnapshot,
+          }),
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(
+            response.status === 404
+              ? "Voice API (/api/tilo-turn) is unavailable. Check your Vercel deployment and GEMINI_API_KEY."
+              : `Unable to reach Tilo (${response.status}).`
+          );
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let receivedInputTranscript = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split("\n\n");
+          buffer = events.pop() ?? "";
+
+          for (const rawEvent of events) {
+            const dataLines = rawEvent
+              .split("\n")
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart());
+
+            if (dataLines.length === 0) continue;
+
+            let msg: ServerMessage;
+            try {
+              msg = JSON.parse(dataLines.join("\n")) as ServerMessage;
+            } catch {
+              continue;
+            }
+
+            if (msg.type === "inputTranscript" && msg.text) {
+              if (!receivedInputTranscript && voicePlaceholderId) {
+                receivedInputTranscript = true;
+                const targetId = voicePlaceholderId;
+                setTranscript((prev) =>
+                  prev.map((e) =>
+                    e.id === targetId ? { ...e, text: msg.text!, isPartial: true } : e
+                  )
+                );
+              } else {
+                appendTranscriptChunk("user", msg.text);
+              }
+            } else if (msg.type === "outputTranscript" && msg.text) {
+              finalizeSpeakerTurn("user");
+              appendTranscriptChunk("tilo", msg.text);
+            } else if (msg.type === "audio" && msg.data) {
+              finalizeSpeakerTurn("user");
+              playPcm24Chunk(msg.data);
+            } else if (msg.type === "turnComplete") {
+              finalizeSpeakerTurn();
+              if (activeSourcesRef.current.size === 0) {
+                updateStatus("listening");
+              }
+            } else if (msg.type === "error") {
+              throw new Error(msg.message ?? "Live voice error.");
+            }
+          }
+        }
+
+        finalizeSpeakerTurn();
+        if (
+          activeSourcesRef.current.size === 0 &&
+          transportModeRef.current === "turn"
+        ) {
+          updateStatus("listening");
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Connection error. Please try again.";
+        setErrorMessage(message);
+        cleanupSession();
+        updateStatus("error");
+      } finally {
+        turnInFlightRef.current = false;
+      }
+    },
+    [
+      appendTranscriptChunk,
+      cleanupSession,
+      finalizeSpeakerTurn,
+      playPcm24Chunk,
+      resetVadState,
+      updateStatus,
+    ]
+  );
+
   const startMicPipeline = useCallback(
     (inputCtx: AudioContext, stream: MediaStream) => {
       if (processorRef.current) return;
@@ -358,14 +543,59 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
         const rms = Math.sqrt(sumSq / channelData.length);
         micLevelRef.current = Math.min(1, rms * 5.5);
 
-        const pcm16k = downsampleTo16k(channelData, inputCtx.sampleRate);
-        const base64 = float32ToPcm16Base64(pcm16k);
+        const pcm16kFloat = downsampleTo16k(channelData, inputCtx.sampleRate);
+        const pcm16kInt16 = float32ToInt16(pcm16kFloat);
+
+        if (transportModeRef.current === "turn") {
+          // Pause VAD while Tilo is speaking or a turn is in flight
+          if (
+            turnInFlightRef.current ||
+            statusRef.current === "speaking" ||
+            activeSourcesRef.current.size > 0
+          ) {
+            resetVadState();
+            return;
+          }
+
+          const speechThreshold = 0.022;
+          if (rms > speechThreshold) {
+            if (!vadActiveRef.current) {
+              vadActiveRef.current = true;
+              recordedChunksRef.current = [...preRollRef.current];
+              preRollRef.current = [];
+            }
+            vadSilenceFramesRef.current = 0;
+            recordedChunksRef.current.push(pcm16kInt16);
+          } else if (vadActiveRef.current) {
+            vadSilenceFramesRef.current += 1;
+            recordedChunksRef.current.push(pcm16kInt16);
+
+            // ~1s of trailing silence (4 frames * 256ms) ends utterance
+            if (vadSilenceFramesRef.current >= 4) {
+              const merged = concatInt16Arrays(recordedChunksRef.current);
+              resetVadState();
+              // Require at least ~0.4s of audio (6400 samples @ 16kHz)
+              if (merged.length >= 6400) {
+                const audioBase64 = int16ToBase64(merged);
+                void executeServerlessTurn({ audioPcm16kBase64: audioBase64 });
+              }
+            }
+          } else {
+            preRollRef.current.push(pcm16kInt16);
+            if (preRollRef.current.length > 2) {
+              preRollRef.current.shift();
+            }
+          }
+          return;
+        }
+
+        const base64 = int16ToBase64(pcm16kInt16);
         sendToTransport({ type: "audio", data: base64 });
       };
 
       startLevelMeter();
     },
-    [sendToTransport, startLevelMeter]
+    [executeServerlessTurn, resetVadState, sendToTransport, startLevelMeter]
   );
 
   const handleServerMessage = useCallback(
@@ -445,6 +675,38 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     ]
   );
 
+  const activateVercelTurnMode = useCallback(
+    async (inputCtx: AudioContext, stream: MediaStream) => {
+      transportModeRef.current = "turn";
+      startMicPipeline(inputCtx, stream);
+      updateStatus("listening");
+
+      const langOption =
+        LANGUAGES.find((l) => l.code === languageRef.current) ?? LANGUAGES[0];
+      const promptToSend = pendingPromptRef.current;
+      pendingPromptRef.current = null;
+
+      if (promptToSend) {
+        setTranscript((prev) => [
+          ...prev.map((e) => ({ ...e, isPartial: false })),
+          {
+            id: `user-${Date.now()}`,
+            speaker: "user",
+            text: promptToSend,
+            isPartial: false,
+          },
+        ]);
+        await executeServerlessTurn({ text: promptToSend });
+      } else {
+        await executeServerlessTurn({
+          text: langOption.greetingPrompt,
+          hideUserEntry: true,
+        });
+      }
+    },
+    [executeServerlessTurn, startMicPipeline, updateStatus]
+  );
+
   const connectHttpStream = useCallback(
     async (inputCtx: AudioContext, stream: MediaStream) => {
       const controller = new AbortController();
@@ -452,34 +714,24 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       transportModeRef.current = "http";
 
       try {
-        const primaryUrl = `/api/live/stream?lang=${encodeURIComponent(languageRef.current)}`;
-        const relativeUrl = new URL(
-          `api/live/stream?lang=${encodeURIComponent(languageRef.current)}`,
-          document.baseURI
-        ).toString();
-
-        let response = await fetch(primaryUrl, {
-          method: "GET",
-          credentials: "same-origin",
-          headers: { Accept: "text/event-stream" },
-          signal: controller.signal,
-        });
-
-        if (response.status === 404 && relativeUrl !== new URL(primaryUrl, window.location.origin).toString()) {
-          response = await fetch(relativeUrl, {
+        const response = await fetch(
+          `/api/live/stream?lang=${encodeURIComponent(languageRef.current)}`,
+          {
             method: "GET",
             credentials: "same-origin",
             headers: { Accept: "text/event-stream" },
             signal: controller.signal,
-          });
+          }
+        );
+
+        // On Vercel / serverless platforms, /api/live/stream returns 404: seamlessly switch to /api/tilo-turn
+        if (response.status === 404) {
+          sseAbortRef.current = null;
+          await activateVercelTurnMode(inputCtx, stream);
+          return;
         }
 
         if (!response.ok || !response.body) {
-          if (response.status === 404) {
-            throw new Error(
-              "The voice server endpoint (/api/live/stream) returned 404. Please reload the preview app so the full-stack server handles the request."
-            );
-          }
           throw new Error(
             `Unable to connect voice stream (${response.status}).`
           );
@@ -533,7 +785,13 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
         updateStatus("error");
       }
     },
-    [cleanupSession, finalizeSpeakerTurn, handleServerMessage, updateStatus]
+    [
+      activateVercelTurnMode,
+      cleanupSession,
+      finalizeSpeakerTurn,
+      handleServerMessage,
+      updateStatus,
+    ]
   );
 
   const startSession = useCallback(
@@ -544,7 +802,6 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
         statusRef.current === "speaking"
       ) {
         if (initialPrompt && transportModeRef.current !== null) {
-          sendToTransport({ type: "text", text: initialPrompt });
           setTranscript((prev) => [
             ...prev.map((e) => ({ ...e, isPartial: false })),
             {
@@ -554,6 +811,11 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
               isPartial: false,
             },
           ]);
+          if (transportModeRef.current === "turn") {
+            void executeServerlessTurn({ text: initialPrompt });
+          } else {
+            sendToTransport({ type: "text", text: initialPrompt });
+          }
         }
         return;
       }
@@ -612,7 +874,7 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
           if (!wsOpened) {
             triggerHttpFallback();
           }
-        }, 2500);
+        }, 1800);
 
         ws.onopen = () => {
           if (fellBackToHttp) return;
@@ -675,6 +937,7 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     [
       cleanupSession,
       connectHttpStream,
+      executeServerlessTurn,
       finalizeSpeakerTurn,
       handleServerMessage,
       sendToTransport,
@@ -702,7 +965,10 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
     (nextLang: LanguageCode) => {
       languageRef.current = nextLang;
       setLanguageState(nextLang);
-      if (transportModeRef.current !== null) {
+      if (
+        transportModeRef.current === "ws" ||
+        transportModeRef.current === "http"
+      ) {
         sendToTransport({ type: "language", language: nextLang });
       }
     },
@@ -714,7 +980,10 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       const trimmed = text.trim();
       if (!trimmed) return;
 
-      if (transportModeRef.current !== null && statusRef.current !== "connecting") {
+      if (
+        transportModeRef.current !== null &&
+        statusRef.current !== "connecting"
+      ) {
         finalizeSpeakerTurn();
         setTranscript((prev) => [
           ...prev,
@@ -725,12 +994,16 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
             isPartial: false,
           },
         ]);
-        sendToTransport({ type: "text", text: trimmed });
+        if (transportModeRef.current === "turn") {
+          void executeServerlessTurn({ text: trimmed });
+        } else {
+          sendToTransport({ type: "text", text: trimmed });
+        }
       } else {
-        startSession(trimmed);
+        void startSession(trimmed);
       }
     },
-    [finalizeSpeakerTurn, sendToTransport, startSession]
+    [executeServerlessTurn, finalizeSpeakerTurn, sendToTransport, startSession]
   );
 
   useEffect(() => {
