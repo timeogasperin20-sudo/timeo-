@@ -452,17 +452,34 @@ export function useTiloVoice(initialLanguage: LanguageCode = "en") {
       transportModeRef.current = "http";
 
       try {
-        const response = await fetch(
-          `/api/live/stream?lang=${languageRef.current}`,
-          {
+        const primaryUrl = `/api/live/stream?lang=${encodeURIComponent(languageRef.current)}`;
+        const relativeUrl = new URL(
+          `api/live/stream?lang=${encodeURIComponent(languageRef.current)}`,
+          document.baseURI
+        ).toString();
+
+        let response = await fetch(primaryUrl, {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { Accept: "text/event-stream" },
+          signal: controller.signal,
+        });
+
+        if (response.status === 404 && relativeUrl !== new URL(primaryUrl, window.location.origin).toString()) {
+          response = await fetch(relativeUrl, {
             method: "GET",
             credentials: "same-origin",
             headers: { Accept: "text/event-stream" },
             signal: controller.signal,
-          }
-        );
+          });
+        }
 
         if (!response.ok || !response.body) {
+          if (response.status === 404) {
+            throw new Error(
+              "The voice server endpoint (/api/live/stream) returned 404. Please reload the preview app so the full-stack server handles the request."
+            );
+          }
           throw new Error(
             `Unable to connect voice stream (${response.status}).`
           );
