@@ -1,0 +1,6 @@
+{
+  "name": "Tilo — Timéo Gasperin",
+  "description": "Tilo, the multilingual voice assistant for Timéo Gasperin — Enterprise B2B Business Development & Sales Engineering.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
